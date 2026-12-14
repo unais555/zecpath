@@ -31,7 +31,6 @@ from apps.jobs.views import (
 
 urlpatterns = [
     path("admin/", admin.site.urls),
-    path("silk/", include("silk.urls", namespace="silk")),
     path("", include("apps.users.urls")),
     path("", include("apps.jobs.urls")),
     path("payments/", include("apps.payments.urls")),
@@ -49,6 +48,9 @@ urlpatterns = [
     path("api/voice/status/<int:call_log_id>/", voice_status_callback_view, name="voice-status"),
 
 ]
+
+if getattr(settings, "ENABLE_SILK", False):
+    urlpatterns += [path("silk/", include("silk.urls", namespace="silk"))]
 
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
