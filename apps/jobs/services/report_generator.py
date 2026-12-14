@@ -1,123 +1,198 @@
+
 import json
 import logging
 
-import openai
-from django.conf import settings
+from apps.jobs.models import (
+    AIAnswer,
+    Application,
+    AuditLog,
+    CandidateReport,
+)
 
-from apps.jobs.models import AIAnswer, Application, AuditLog, CandidateReport
+from apps.jobs.services.gemini_client import client, MODEL_NAME
 
-openai.api_key = settings.OPENAI_API_KEY
+
 logger = logging.getLogger("zecpath.ai")
 error_logger = logging.getLogger("django")
 
 
 class CandidateReportService:
+
     @staticmethod
     def generate_report(application_id, requested_by_user):
-        logger.info(f"Initiating AI report generation for Application ID: {application_id}")
+
+        logger.info(
+            "Initiating AI report generation for Application ID: %s",
+            application_id,
+        )
+
         application = Application.objects.get(id=application_id)
 
-        # 1. Return existing report if already generated (saves API costs)
+        # 1. Return existing report if already generated.
         if hasattr(application, "report"):
             return application.report
 
-        # 2. Gather Data (Handling missing fields gracefully)
-        # Assuming you have an 'ats_score' on your Application model. Default to 0 if not.
+        # 2. Gather application data.
         ats_score = getattr(application, "ats_score", 0) or 0
 
         if not hasattr(application, "interview_session"):
-            raise ValueError("Cannot generate report: No interview session found.")
+            raise ValueError(
+                "Cannot generate report: No interview session found."
+            )
 
-        answers = AIAnswer.objects.filter(question__session=application.interview_session)
+        answers = AIAnswer.objects.filter(
+            question__session=application.interview_session
+        ).select_related("question")
+
         if not answers.exists():
-            raise ValueError("Cannot generate report: Interview transcript is empty.")
+            raise ValueError(
+                "Cannot generate report: Interview transcript is empty."
+            )
 
         try:
-            # Calculate Average Interview Score
+
+            # 3. Calculate average interview score.
+            scored_answers = [
+                answer for answer in answers
+                if answer.final_score is not None
+            ]
+
+            if not scored_answers:
+                raise ValueError(
+                    "Cannot generate report: No scored answers available."
+                )
+
             interview_score = (
-                sum(ans.final_score for ans in answers if ans.final_score) / answers.count()
+                sum(float(answer.final_score) for answer in scored_answers)
+                / len(scored_answers)
             )
-            # interview_score = 46
 
-            # Combine transcript for context
+            # 4. Combine interview answers for AI context.
             transcript_text = "\n".join(
-                [f"Q: {a.question.question_text}\nA: {a.answer_text}" for a in answers]
+                [
+                    f"Q: {answer.question.question_text}\n"
+                    f"A: {answer.answer_text}"
+                    for answer in answers
+                ]
             )
-            # transcript_text = """
-            # Q: Are you available for a quick screening?
-            # A: Yes, I am available right now.
 
-            # Q: Could you briefly describe your experience with Python and Django?
-            # A: I have been using Python for 3 years. I recently built a secure Django REST API with Redis caching, Celery queues, and custom JWT authentication.
+            # 5. Calculate overall score.
+            overall_score = (
+                (float(ats_score) * 0.3)
+                + (float(interview_score) * 0.7)
+            )
 
-            # Q: How do you handle database performance issues like the N+1 query problem?
-            # A: I use select_related for foreign keys and prefetch_related for many-to-many relationships.
-            # """
-
-            # 3. Calculate Overall Algorithm Score (30% Resume ATS, 70% Live AI Interview)
-            overall_score = (float(ats_score) * 0.3) + (float(interview_score) * 0.7)
-
-            # 4. Generate Insights using OpenAI Structured JSON
+            # 6. Generate report insights using Gemini.
             prompt = f"""
-            You are an expert Technical Recruiter evaluating a candidate for the {application.job.title} role.
-            Resume ATS Score: {ats_score}/100
-            AI Interview Score: {interview_score}/100
-            
-            Interview Transcript:
-            {transcript_text}
-            
-            Based on this data, generate a JSON report with strictly these keys:
-            - "summary": A 3-sentence executive summary of the candidate's fit for the role.
-            - "strengths": An array of 3 specific technical or soft-skill strengths (strings).
-            - "risks": An array of 1-2 potential risks, weaknesses, or areas for concern (strings).
-            """
+You are an expert technical recruiter evaluating a candidate
+for the {application.job.title} role.
 
-            response = openai.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "system", "content": prompt}],
-                response_format={"type": "json_object"},
-                temperature=0.3,
+Resume ATS Score: {ats_score}/100
+AI Interview Score: {interview_score}/100
+
+Interview Transcript:
+{transcript_text}
+
+Generate a fair and evidence-based candidate evaluation.
+
+Return valid JSON with exactly these keys:
+
+{{
+    "summary": "A 3-sentence executive summary of the candidate's fit.",
+    "strengths": [
+        "Specific technical or soft-skill strength",
+        "Specific technical or soft-skill strength",
+        "Specific technical or soft-skill strength"
+    ],
+    "risks": [
+        "Potential risk, weakness, or area for concern"
+    ]
+}}
+
+Rules:
+- Generate exactly 3 strengths.
+- Generate 1 or 2 risks.
+- Base the evaluation on the supplied scores and transcript.
+- Do not invent experience, qualifications, or skills.
+- Use professional and objective language.
+"""
+
+            response = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "temperature": 0.3,
+                    "max_output_tokens": 600,
+                },
             )
 
-            insights = json.loads(response.choices[0].message.content)
+            if not response.text:
+                raise ValueError(
+                    "Gemini returned an empty report response."
+                )
 
-            # Mock data
-            # insights = {
-            #     "summary": "[MOCK DATA] The candidate demonstrated excellent knowledge of backend systems but hit an OpenAI billing limit during the interview.",
-            #     "strengths": [
-            #         "Resilience in debugging",
-            #         "Strong Django architecture skills",
-            #         "API Integration",
-            #     ],
-            #     "risks": ["Needs to top up OpenAI API credits"],
-            # }
+            insights = json.loads(response.text)
 
-            # 5. Save and Return the Report
+            # 7. Validate Gemini output.
+            summary = insights.get("summary")
+            strengths = insights.get("strengths")
+            risks = insights.get("risks")
+
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValueError("Invalid report summary.")
+
+            if (
+                not isinstance(strengths, list)
+                or len(strengths) != 3
+                or not all(
+                    isinstance(item, str) and item.strip()
+                    for item in strengths
+                )
+            ):
+                raise ValueError("Invalid report strengths.")
+
+            if (
+                not isinstance(risks, list)
+                or not 1 <= len(risks) <= 2
+                or not all(
+                    isinstance(item, str) and item.strip()
+                    for item in risks
+                )
+            ):
+                raise ValueError("Invalid report risks.")
+
+            # 8. Save report.
             report = CandidateReport.objects.create(
                 application=application,
                 overall_score=round(overall_score, 2),
-                summary=insights.get("summary", "No summary generated."),
-                strengths=insights.get("strengths", []),
-                risks=insights.get("risks", []),
+                summary=summary.strip(),
+                strengths=strengths,
+                risks=risks,
             )
+
+            # 9. Create audit log.
             AuditLog.objects.create(
                 user=requested_by_user,
                 action="GENERATED_AI_REPORT",
                 target_object_id=str(application_id),
-                details={"overall_score": overall_score},
+                details={
+                    "overall_score": round(overall_score, 2)
+                },
             )
-            logger.info(f"Successfully generated AI report for Application {application_id}")
+
+            logger.info(
+                "Successfully generated AI report for Application %s",
+                application_id,
+            )
+
             return report
-        except openai.RateLimitError:
-            # 3. Failure Tracking: AI specific issues
-            error_logger.error(
-                f"OpenAI Rate Limit Exceeded for Application {application_id}. Retry required."
-            )
-            raise ValueError("AI Service is temporarily unavailable due to rate limits.")
 
         except Exception:
-            # 4. Global Exception Alert
+
             error_logger.exception(
-                f"Critical failure generating report for Application {application_id}"
+                "Failed to generate AI report for Application %s",
+                application_id,
             )
-            raise ValueError("An unexpected error occurred during AI evaluation.")
+
+            raise

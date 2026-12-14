@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interview live tester</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; color: #1c1c1e; }
+  h1 { font-size: 20px; }
+  label { display: block; font-size: 13px; margin: 8px 0 2px; color: #555; }
+  input[type=text] { width: 100%; padding: 8px; box-sizing: border-box; border: 1px solid #bbb; border-radius: 6px; }
+  .row { display: flex; gap: 12px; }
+  .row > div { flex: 1; }
+  button { padding: 10px 18px; border: 0; border-radius: 6px; background: #1f6feb; color: #fff; font-size: 15px; cursor: pointer; }
+  button:disabled { background: #aab; cursor: not-allowed; }
+  #rec { background: #d33; margin-left: 8px; }
+  #rec:disabled { background: #caa; }
+  #status { margin: 16px 0 8px; padding: 10px; background: #f2f4f7; border-radius: 6px; font-weight: 600; }
+  #log div { padding: 8px 10px; margin: 6px 0; border-radius: 6px; font-size: 14px; white-space: pre-wrap; }
+  .ai { background: #e8f1ff; }
+  .me { background: #eaf7ea; }
+  .sys { background: #f4f4f4; color: #666; font-size: 12px; }
+  .err { background: #ffe8e8; color: #a00; }
+</style>
+</head>
+<body>
+<h1>Interview live tester</h1>
+<p style="font-size:13px;color:#666">Serve this page with <code>python -m http.server 5500</code> and open
+<code>http://localhost:5500/interview_tester.html</code> (microphone access needs localhost or HTTPS). Use headphones to avoid echo.</p>
+
+<div class="row">
+  <div><label for="host">Backend host:port</label><input type="text" id="host" value="localhost:8000"></div>
+  <div><label for="session">Session ID</label><input type="text" id="session"></div>
+</div>
+<label for="token">Invitation token</label>
+<input type="text" id="token">
+<label><input type="checkbox" id="secure"> Backend uses HTTPS / WSS</label>
+<p>
+  <button id="connect">Connect</button>
+  <button id="rec" disabled>Start answering</button>
+</p>
+
+<div id="status">Not connected</div>
+<div id="log"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+for (const k of ["host", "session", "token"]) if (params.get(k)) $(k).value = params.get(k);
+
+let ws = null, stream = null, recorder = null, chunks = [], sentAt = 0, finished = false;
+
+function log(cls, text) {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.textContent = text;
+  $("log").appendChild(d);
+  d.scrollIntoView({ block: "end" });
+}
+const setStatus = t => { $("status").textContent = t; };
+const httpBase = () => `${$("secure").checked ? "https" : "http"}://${$("host").value.trim()}`;
+
+function enableRecording() {
+  if (finished) return;
+  $("rec").disabled = false;
+  $("rec").textContent = "Start answering";
+  setStatus("Your turn: click Start answering, speak, then click Stop and send");
+}
+
+function playAI(url, onDone) {
+  setStatus("AI is speaking...");
+  log("sys", "Audio URL (open it in a new tab to see the server's response): " + httpBase() + url);
+  const audio = new Audio(httpBase() + url);
+  audio.onended = () => { if (onDone) onDone(); enableRecording(); };
+  audio.onerror = () => { log("err", "Could not load AI audio: " + url); enableRecording(); };
+  audio.play().catch(e => { log("err", "Playback blocked: " + e.message); enableRecording(); });
+}
+
+function handle(m) {
+  switch (m.event) {
+    case "preparing":
+      setStatus("Preparing interview (generating questions on first connect can be slow)...");
+      break;
+    case "interview_started":
+    case "interview_resumed":
+      log("sys", `${m.event}: question ${m.question_number} of ${m.total_questions}`);
+      log("ai", "AI: " + m.question);
+      playAI(m.audio_url);
+      break;
+    case "processing_started":
+      setStatus("Transcribing and thinking...");
+      break;
+    case "ai_response": {
+      const secs = sentAt ? ((performance.now() - sentAt) / 1000).toFixed(1) : "?";
+      log("me", "You (transcribed): " + (m.transcript || "(nothing heard)"));
+      log("ai", "AI: " + m.response_text);
+      log("sys", `Round trip: ${secs}s`);
+      if (m.is_complete) {
+        finished = true;
+        playAI(m.audio_url, () => { setStatus("Interview complete"); ws.close(); });
+      } else {
+        playAI(m.audio_url);
+      }
+      break;
+    }
+    case "error":
+      log("err", "Server error: " + m.message);
+      enableRecording();
+      break;
+    case "interview_completed":
+    case "interview_timeout":
+      finished = true;
+      setStatus(m.event);
+      break;
+  }
+}
+
+$("connect").onclick = async () => {
+  if (ws) ws.close();
+  finished = false;
+  $("log").innerHTML = "";
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    log("err", "Microphone blocked: " + e.message);
+    return;
+  }
+
+  const scheme = $("secure").checked ? "wss" : "ws";
+  const url = `${scheme}://${$("host").value.trim()}/ws/interview/${$("session").value.trim()}/` +
+              `?invitation_token=${encodeURIComponent($("token").value.trim())}`;
+  const sock = ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => setStatus("Connected, waiting for the first question...");
+  ws.onmessage = e => { if (ws === sock) handle(JSON.parse(e.data)); };
+  ws.onclose = e => {
+    if (ws !== sock) return;  // ignore a stale, older connection
+    $("rec").disabled = true;
+    const why = { 4001: "invalid or expired link", 4004: "interview already completed",
+                  4005: "time limit exceeded", 1011: "server failed to start the interview" }[e.code] || "";
+    log("sys", `Connection closed (code ${e.code}) ${why}`);
+    if (!finished) setStatus("Disconnected");
+  };
+};
+
+function pickMime() {
+  return ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+    .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+}
+
+$("rec").onclick = () => {
+  if (recorder && recorder.state === "recording") {
+    recorder.stop();
+    $("rec").disabled = true;
+    return;
+  }
+  chunks = [];
+  recorder = new MediaRecorder(stream, { mimeType: pickMime() });
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      log("err", "Connection is closed, so nothing was sent. Click Connect again.");
+      setStatus("Disconnected");
+      return;
+    }
+    const buf = await new Blob(chunks).arrayBuffer();
+    log("sys", `Sending ${(buf.byteLength / 1024).toFixed(0)} KB of audio`);
+    ws.send(JSON.stringify({ event: "start_audio" }));
+    for (let i = 0; i < buf.byteLength; i += 65536) ws.send(buf.slice(i, i + 65536));
+    sentAt = performance.now();
+    ws.send(JSON.stringify({ event: "end_audio" }));
+    setStatus("Sent, waiting for the AI...");
+  };
+  recorder.start();
+  $("rec").textContent = "Stop and send";
+  setStatus("Recording... speak now");
+};
+</script>
+</body>
+</html>

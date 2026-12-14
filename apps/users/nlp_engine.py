@@ -33,7 +33,7 @@ SKILLS_DB = {
 }
 
 
-def extract_skills(text: str) -> list:
+def extract_skills(text):
     text_lower = text.lower()
     extracted_skills = set()
 
@@ -62,7 +62,7 @@ def extract_years_of_experience(text):
     return 0
 
 
-def extract_contact_info(text: str) -> dict:
+def extract_contact_info(text):
     email_pattern = r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+"
     phone_pattern = r"\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}"
 

@@ -3,6 +3,7 @@ venv/
 .venv/
 venv_old/
 .venv_old/
+3_14_venvb
 _pycache_/
 db.sqlite3
 media/
@@ -18,3 +19,13 @@ logs/
 celerybeat-schedule
 celerybeat.pid
 
+private.key
+secrets/
+*.key
+
+
+test_audio/
+test_microphone.py
+test_microphone.wav
+
+SETUP.md

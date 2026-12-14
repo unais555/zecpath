@@ -1,4 +1,5 @@
 from django.urls import path
+from django.views.generic import TemplateView
 
 from .views import (
     ApplyJobAPIView,
@@ -19,6 +20,10 @@ from .views import (
     PublicJobListAPIView,
     RetrieveInterviewResultsAPIView,
     SubmitAnswerAPIView,
+    CandidateInterviewAudioAPIView,
+    InterviewJoinInfoAPIView,
+    ScheduleInterviewsAPIView,
+    CancelInterviewScheduleAPIView,
 )
 
 urlpatterns = [
@@ -96,4 +101,17 @@ urlpatterns = [
         PremiumAnalyticsAPIView.as_view(),
         name="premium-analytics",
     ),
+    path(
+        "interviews/<int:session_id>/audio/<str:filename>/",
+        CandidateInterviewAudioAPIView.as_view(),
+        name="interview-audio",
+    ),
+    path("interview/", TemplateView.as_view(template_name="interview/screening.html"),
+         name="interview-page"),
+    path("interviews/join/", InterviewJoinInfoAPIView.as_view(), name="interview-join"),
+    path("interviews/<int:session_id>/cancel-schedule/",
+         CancelInterviewScheduleAPIView.as_view(), name="interview-cancel-schedule"),
+    path("employer/interviews/schedule/", ScheduleInterviewsAPIView.as_view(),
+         name="employer-schedule-interviews"),
+
 ]

@@ -65,34 +65,34 @@ class LogoutAPIView(APIView):
             )
 
 
-class EmployerDashboardAPIView(APIView):
-    permission_classes = [IsEmployer]
+# class EmployerDashboardAPIView(APIView):
+#     permission_classes = [IsEmployer]
 
-    @extend_schema(tags=["Users"], responses={200: OpenApiTypes.OBJECT})
-    def get(self, request):
-        profile = request.user.employer_profile
-        return Response(
-            {
-                "message": "Welcome to the Employer Dashboard!",
-                "company_name": profile.company_name,
-                "email": request.user.email,
-            }
-        )
+#     @extend_schema(tags=["Users"], responses={200: OpenApiTypes.OBJECT})
+#     def get(self, request):
+#         profile = request.user.employer_profile
+#         return Response(
+#             {
+#                 "message": "Welcome to the Employer Dashboard!",
+#                 "company_name": profile.company_name,
+#                 "email": request.user.email,
+#             }
+#         )
 
 
-class CandidateDashboardAPIView(APIView):
-    permission_classes = [IsCandidate]
+# class CandidateDashboardAPIView(APIView):
+#     permission_classes = [IsCandidate]
 
-    @extend_schema(tags=["Users"], responses={200: OpenApiTypes.OBJECT})
-    def get(self, request):
-        profile = request.user.candidate_profile
-        return Response(
-            {
-                "message": "Welcome to the Candidate Dashboard!",
-                "skills": profile.skills,
-                "email": request.user.email,
-            }
-        )
+#     @extend_schema(tags=["Users"], responses={200: OpenApiTypes.OBJECT})
+#     def get(self, request):
+#         profile = request.user.candidate_profile
+#         return Response(
+#             {
+#                 "message": "Welcome to the Candidate Dashboard!",
+#                 "skills": profile.skills,
+#                 "email": request.user.email,
+#             }
+#         )
 
 
 class EmployerProfileDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
@@ -131,11 +131,7 @@ class ResumeParseAndUploadAPIView(APIView):
     permission_classes = [IsAuthenticated, IsCandidate]
     parser_classes = [MultiPartParser, FormParser]
 
-    @extend_schema(
-        tags=["Users"],
-        request=ResumeUploadSerializer,
-        responses={200: OpenApiTypes.OBJECT},
-    )
+
     def post(self, request):
         serializer = ResumeUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)

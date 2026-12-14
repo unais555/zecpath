@@ -1,8 +1,10 @@
+import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 from django_cryptography.fields import encrypt
+from model_utils import FieldTracker
 
 from apps.users.models import CandidateProfile, EmployerProfile
 
@@ -44,6 +46,7 @@ class Job(models.Model):
         help_text="ATS score (0-100) below which candidates are automatically rejected.",
     )
     is_automation_enabled = models.BooleanField(default=True)
+
 
     def clean(self):
         if self.min_salary and self.max_salary and self.min_salary > self.max_salary:
@@ -89,7 +92,7 @@ class Application(models.Model):
 
     ats_score = models.IntegerField(default=0)
     is_manually_overridden = models.BooleanField(default=False)
-
+    tracker = FieldTracker(fields=["status"])
     class Meta:
         indexes = [
             models.Index(fields=["candidate", "status"], name="idx_app_candidate_status"),
@@ -160,6 +163,7 @@ class AICallLog(models.Model):
         COMPLETED = "COMPLETED", "Completed"
         FAILED = "FAILED", "Failed"
         NO_ANSWER = "NO_ANSWER", "No Answer"
+        CALLING = "CALLING", "Calling"
 
     application = models.OneToOneField(
         Application, on_delete=models.CASCADE, related_name="ai_call"
@@ -207,6 +211,24 @@ class AIInterviewSession(models.Model):
     # Timestamps
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
+
+
+    
+    scheduled_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="When the interview starts. Empty means the candidate may join any time.",
+    )
+    invitation_sent_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="When the confirmation email (time, no link) was sent.",
+    )
+    link_sent_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="When the personal interview link was emailed.",
+    )
+    invitation_cancelled_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     # state managing
@@ -216,7 +238,18 @@ class AIInterviewSession(models.Model):
         default=False,
         help_text="True if the AI is currently asking a dynamic follow-up.",
     )
+    pending_question = models.ForeignKey(
+        "AIQuestion",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="pending_sessions"
+    )
 
+    pending_answer_text = encrypt(
+        models.TextField(blank=True, default="")
+    )
+   
     def get_duration_seconds(self):
         if self.started_at and self.ended_at:
             return (self.ended_at - self.started_at).total_seconds()
@@ -226,18 +259,44 @@ class AIInterviewSession(models.Model):
         return f"Interview Session - {self.application.candidate.user.email}"
 
 
+class QuestionCategory(models.TextChoices):
+    INTRODUCTION = "INTRO", "Introduction"
+    EXPERIENCE = "EXPERIENCE", "Experience"
+    SKILLS = "SKILLS", "Technical Skills"
+    AVAILABILITY = "AVAILABILITY", "Availability"
+    SALARY = "SALARY", "Salary Expectations"
+
+
 class AIQuestion(models.Model):
     """Tracks each individual question asked by the AI."""
 
     session = models.ForeignKey(
-        AIInterviewSession, on_delete=models.CASCADE, related_name="questions"
+        AIInterviewSession,
+        on_delete=models.CASCADE,
+        related_name="questions",
     )
+
     question_text = models.TextField()
-    order = models.PositiveIntegerField(help_text="The sequence number of the question.")
+
+    category = models.CharField(
+        max_length=20,
+        choices=QuestionCategory.choices,
+    )
+
+    order = models.PositiveIntegerField(
+        help_text="The sequence number of the question."
+    )
+
     asked_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["order"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "order"],
+                name="unique_ai_question_order_per_session",
+            )
+        ]
 
     def __str__(self):
         return f"Q{self.order}: {self.question_text[:50]}..."
@@ -278,12 +337,51 @@ class AIAnswer(models.Model):
         return f"Answer to Q{self.question.order}"
 
 
-class QuestionCategory(models.TextChoices):
-    INTRODUCTION = "INTRO", "Introduction"
-    EXPERIENCE = "EXPERIENCE", "Experience"
-    SKILLS = "SKILLS", "Technical Skills"
-    AVAILABILITY = "AVAILABILITY", "Availability"
-    SALARY = "SALARY", "Salary Expectations"
+
+class AudioProcessingRequest(models.Model):
+    """Tracks individual audio-processing requests for an interview."""
+
+    class ProcessingStatus(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        PROCESSING = "PROCESSING", "Processing"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    request_id = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        editable=False,
+        help_text="Unique identifier used to prevent duplicate processing.",
+    )
+
+    session = models.ForeignKey(
+        AIInterviewSession,
+        on_delete=models.CASCADE,
+        related_name="audio_requests",
+    )
+
+    status = models.CharField(
+        max_length=20,
+        choices=ProcessingStatus.choices,
+        default=ProcessingStatus.PENDING,
+    )
+
+    response_text = models.TextField(blank=True, default="")
+
+    output_audio_path = models.CharField(
+        max_length=500,
+        blank=True,
+        default="",
+    )
+
+    error_message = models.TextField(blank=True, default="")
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"Audio Request {self.request_id} - {self.status}"
 
 
 class JobScreeningTemplate(models.Model):
@@ -305,8 +403,6 @@ class JobScreeningTemplate(models.Model):
     def __str__(self):
         return f"{self.job.title} - Q{self.order}: {self.category}"
 
-
-from django.db import models
 
 
 class AvailabilitySlot(models.Model):

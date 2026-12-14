@@ -39,7 +39,7 @@ def extract_text_from_docx(file_obj):
         raise ValidationError(f"Failed to parse DOCX document: {e!s}")
 
 
-def clean_and_normalize_text(raw_text: str) -> str:
+def clean_and_normalize_text(raw_text):
     if not raw_text:
         return ""
 

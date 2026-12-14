@@ -24,6 +24,16 @@ from drf_spectacular.views import (
     SpectacularRedocView,
     SpectacularSwaggerView,
 )
+from apps.jobs.views import (
+    voice_webhook_view,
+    voice_status_callback_view
+)
+from apps.jobs.views_vonage import (
+    vonage_answer_view,
+    vonage_input_view,
+    vonage_event_view,
+    vonage_fallback_view,
+)
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -39,6 +49,32 @@ urlpatterns = [
         name="swagger-ui",
     ),
     path("api/redoc/", SpectacularRedocView.as_view(url_name="schema"), name="redoc"),
+
+    #twilio webhook
+    path("api/voice/webhook/<int:call_log_id>/", voice_webhook_view, name="voice-webhook"),
+    path("api/voice/status/<int:call_log_id>/", voice_status_callback_view, name="voice-status"),
+
+    #vonage webhook
+    path(
+        "api/vonage/answer/",
+        vonage_answer_view,
+        name="vonage-answer",
+    ),
+    path(
+        "api/vonage/event/",
+        vonage_event_view,
+        name="vonage-event",
+    ),
+    path(
+        "api/vonage/input/",
+        vonage_input_view,
+        name="vonage-input",
+    ),
+    path(
+        "api/vonage/fallback/",
+        vonage_fallback_view,
+        name="vonage-fallback",
+    ),
 ]
 
 if settings.DEBUG:

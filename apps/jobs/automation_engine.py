@@ -1,7 +1,10 @@
+#Shortlist automation based on ats threshold
 from django.core.mail import send_mail
+from django.conf import settings
 
 from .models import Application
 
+from_email = settings.DEFAULT_FROM_EMAIL
 
 def send_automation_email(application, action):
     candidate_email = application.candidate.user.email
@@ -14,7 +17,7 @@ def send_automation_email(application, action):
         subject = f"Update on your application for {job_title}"
         message = "Thank you for applying. Unfortunately, we will not be moving forward with your application at this time."
 
-        send_mail(subject, message, "zecpath@ats.com", [candidate_email], fail_silently=True)
+    send_mail(subject, message, from_email, [candidate_email], fail_silently=False)
 
 
 def process_application_automation(application_id):

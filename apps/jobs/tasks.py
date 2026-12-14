@@ -1,12 +1,16 @@
 import datetime
+from datetime import timedelta
 import time
+import logging
 
 from celery import shared_task
 from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from django.template.loader import render_to_string
 from django.utils import timezone
+from django.conf import settings
 
+from apps.jobs.automation_engine import process_application_automation
 from .eligibility import CallEligibilityEngine
 from .models import (
     AICallLog,
@@ -14,35 +18,46 @@ from .models import (
     InterviewReminderLog,
     InterviewSchedule,
     NotificationLog,
+    AIInterviewSession
 )
 from .services.ai_voice_bridge import (
     AIVoiceAPIError,
     AIVoiceBridgeService,
-    RateLimitError,
 )
+from apps.jobs.services.vonage_voice_service import VonageVoiceService
+from apps.jobs.services.ai_flow_manager import AIFlowManager
+from apps.jobs.services.answer_scoring_engine import AnswerScoringEngine
 
+
+from_email = settings.DEFAULT_FROM_EMAIL
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
-def send_async_email(self, recipient_email, subject, template_name, context, event_type):
-    log = NotificationLog.objects.create(
-        recipient=recipient_email,
-        subject=subject,
-        event_type=event_type,
-        status="PENDING",
-    )
+def send_async_email(
+    self,
+    log_id,
+    recipient_email,
+    subject,
+    template_name,
+    context,
+    event_type
+):
+    log = NotificationLog.objects.get(id=log_id)
 
     try:
-        # Render HTML and plain text templates
-        html_content = render_to_string(f"emails/{template_name}.html", context)
-        text_content = render_to_string(f"emails/{template_name}.txt", context)
+        html_content = render_to_string(
+            f"emails/{template_name}.html", context
+        )
 
-        # Construct and send the email
+        text_content = render_to_string(
+            f"emails/{template_name}.txt", context
+        )
         email = EmailMultiAlternatives(
             subject=subject,
             body=text_content,
-            from_email="ats@yourcompany.com",
+            from_email=from_email,
             to=[recipient_email],
         )
+
         email.attach_alternative(html_content, "text/html")
         email.send(fail_silently=False)
 
@@ -50,12 +65,11 @@ def send_async_email(self, recipient_email, subject, template_name, context, eve
         log.save(update_fields=["status"])
 
     except Exception as e:
-        # Log the failure and trigger a retry
         log.status = "FAILED"
         log.error_message = str(e)
         log.save(update_fields=["status", "error_message"])
-        raise self.retry(exc=e)
 
+        raise self.retry(exc=e)
 
 @shared_task
 def parse_resume_task(application_id):
@@ -95,10 +109,8 @@ def process_ai_call_trigger(self, application_id):
 
     if scheduled_time > timezone.localtime(timezone.now()):
         delay_seconds = (scheduled_time - timezone.localtime(timezone.now())).total_seconds()
-        # print(
-        #     f"Outside business hours. Scheduling call for {scheduled_time} (in {delay_seconds} seconds)"
-        # )
 
+        #apply_async -> Specifies how many seconds Celery should wait before executing the task.
         execute_external_call.apply_async(args=[call_log.id], countdown=delay_seconds)
         return f"Scheduled for {scheduled_time}"
 
@@ -213,3 +225,293 @@ def _trigger_reminders_for_window(start_time_window_start, start_time_window_end
                 status=InterviewReminderLog.Status.FAILED,
                 error_message=str(e),
             )
+
+
+
+@shared_task
+def run_application_automation():
+    """Automatically evaluates pending job applications."""
+
+    pending_apps = Application.objects.filter(
+        status=Application.ApplicationStatus.APPLIED,
+        is_manually_overridden=False,
+        job__is_automation_enabled=True,
+    )
+
+    count = 0
+
+    for app in pending_apps:
+        process_application_automation(app.id)
+        count += 1
+
+    return f"Evaluated {count} applications"
+
+
+
+
+
+
+logger = logging.getLogger(__name__)
+
+
+
+def process_candidate_speech(call_log_id: int, transcript: str):
+
+    call_log = (
+        AICallLog.objects
+        .select_related("application")
+        .get(id=call_log_id)
+    )
+
+    session, created = AIInterviewSession.objects.get_or_create(
+        application=call_log.application,
+        defaults={"call_log": call_log},
+    )
+
+    if session.call_log_id is None:
+        session.call_log = call_log
+        session.save(update_fields=["call_log"])
+
+    flow_manager = AIFlowManager(session.id)
+
+    next_prompt, is_complete = (
+        flow_manager.process_candidate_answer(transcript)
+    )
+
+    if is_complete:
+        call_log.status = AICallLog.CallStatus.COMPLETED
+        call_log.save(update_fields=["status", "updated_at"])
+
+    return {
+        "call_log_id": call_log_id,
+        "session_id": session.id,
+        "next_prompt": next_prompt,
+        "is_complete": is_complete,
+    }
+
+
+@shared_task(
+    bind=True,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    max_retries=3,
+)
+def process_candidate_speech_task(self, call_log_id: int, transcript: str):
+
+    return process_candidate_speech(call_log_id, transcript)
+
+
+
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
+def schedule_voicemail_recall_task(self, call_log_id: int, to_number: str):
+    """Marks call as QUEUED and schedules a recall 24 hours later when AMD detects voicemail."""
+    call_log = AICallLog.objects.get(id=call_log_id)
+    call_log.status = AICallLog.CallStatus.QUEUED
+    call_log.save(update_fields=["status"])
+
+    execute_external_call.apply_async(
+        args=[call_log_id, to_number],
+        eta=timezone.now() + timedelta(hours=24),
+    )
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
+def handle_dropped_call_cleanup_task(self, call_log_id: int, call_status: str = ""):
+    """Updates AICallLog status cleanly when a call is unanswered, busy, canceled, or failed."""
+    call_log = AICallLog.objects.select_related("application").get(id=call_log_id)
+    if call_log.status == AICallLog.CallStatus.COMPLETED:
+        return
+
+    normalized = (call_status or "").lower()
+    if normalized == "no-answer":
+        call_log.status = AICallLog.CallStatus.NO_ANSWER
+    else:
+        call_log.status = AICallLog.CallStatus.FAILED
+
+    call_log.save(update_fields=["status"])
+
+
+
+
+
+
+
+
+
+@shared_task(bind=True, max_retries=3)
+def start_ai_screening_call_task(
+    self,
+    call_log_id: int,
+    language: str = "en-IN",
+    voice: str = "Polly.Raveena",
+):
+    # STEP 1: Claim the call and prevent duplicate tasks.
+    with transaction.atomic():
+        call_log = (
+            AICallLog.objects
+            .select_for_update()
+            .select_related("application__candidate__user")
+            .get(id=call_log_id)
+        )
+
+        if (
+            call_log.provider_call_sid
+            or call_log.status != AICallLog.CallStatus.QUEUED
+        ):
+            return {
+                "call_log_id": call_log_id,
+                "skipped": True,
+                "status": call_log.status,
+            }
+
+        to_number = call_log.application.candidate.user.phone
+
+        if not to_number:
+            call_log.status = AICallLog.CallStatus.FAILED
+            call_log.save(update_fields=["status"])
+
+            return {
+                "call_log_id": call_log_id,
+                "skipped": True,
+                "reason": "missing_phone",
+            }
+
+        call_log.status = AICallLog.CallStatus.CALLING
+        call_log.save(update_fields=["status"])
+
+    # STEP 2: Initialize the AI interview.
+    try:
+        session, _ = AIInterviewSession.objects.get_or_create(
+            application=call_log.application,
+            defaults={"call_log": call_log},
+        )
+
+        if session.call_log_id is None:
+            session.call_log = call_log
+            session.save(update_fields=["call_log"])
+
+        flow_manager = AIFlowManager(session.id)
+        first_question = flow_manager.initialize_interview()
+
+        if first_question is None:
+            raise ValueError(
+                "No first interview question was generated."
+            )
+
+    except Exception as exc:
+        logger.exception(
+            "Interview initialization failed. call_log_id=%s",
+            call_log_id,
+        )
+
+        if self.request.retries < self.max_retries:
+            AICallLog.objects.filter(
+                id=call_log_id,
+                status=AICallLog.CallStatus.CALLING,
+                provider_call_sid__isnull=True,
+            ).update(status=AICallLog.CallStatus.QUEUED)
+
+            raise self.retry(exc=exc, countdown=60)
+
+        AICallLog.objects.filter(
+            id=call_log_id,
+            status=AICallLog.CallStatus.CALLING,
+            provider_call_sid__isnull=True,
+        ).update(status=AICallLog.CallStatus.FAILED)
+
+        raise
+
+    # STEP 3: Place the outbound call through Vonage.
+    try:
+        voice_service = VonageVoiceService()
+
+        call_uuid = voice_service.trigger_outbound_call(
+            to_number=to_number,
+            call_log_id=call_log_id,
+        )
+
+    except Exception:
+        logger.exception(
+            "Vonage outbound call request failed. "
+            "Automatic retry disabled to prevent duplicate calls. "
+            "call_log_id=%s",
+            call_log_id,
+        )
+
+        AICallLog.objects.filter(
+            id=call_log_id,
+            status=AICallLog.CallStatus.CALLING,
+            provider_call_sid__isnull=True,
+        ).update(status=AICallLog.CallStatus.FAILED)
+
+        raise
+
+    # STEP 4: Save the Vonage call UUID.
+    updated = AICallLog.objects.filter(
+        id=call_log_id,
+        status=AICallLog.CallStatus.CALLING,
+        provider_call_sid__isnull=True,
+    ).update(
+        provider_call_sid=call_uuid,
+        status=AICallLog.CallStatus.IN_PROGRESS,
+    )
+
+    if not updated:
+        logger.critical(
+            "Vonage call was created, but its UUID could not be saved. "
+            "call_log_id=%s, call_uuid=%s",
+            call_log_id,
+            call_uuid,
+        )
+
+        return {
+            "call_log_id": call_log_id,
+            "session_id": session.id,
+            "call_uuid": call_uuid,
+            "database_save_failed": True,
+        }
+
+    logger.info(
+        "Vonage AI screening call initiated successfully. "
+        "call_log_id=%s, session_id=%s, call_uuid=%s",
+        call_log_id,
+        session.id,
+        call_uuid,
+    )
+
+    return {
+        "call_log_id": call_log_id,
+        "session_id": session.id,
+        "call_uuid": call_uuid,
+        "first_question": first_question.question_text,
+        "status": AICallLog.CallStatus.IN_PROGRESS,
+    }
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
+def schedule_voicemail_recall_task(self, call_log_id: int):
+    """Resets call_sid and queues a recall 24 hours later when AMD detects voicemail."""
+    AICallLog.objects.filter(id=call_log_id).update(
+        status=AICallLog.CallStatus.QUEUED,
+        provider_call_sid="",
+    )
+    start_ai_screening_call_task.apply_async(
+        args=[call_log_id],
+        eta=timezone.now() + timedelta(hours=24),
+    )
+
+
+
+
+@shared_task
+def send_due_interview_links():
+    """Runs every minute (see CELERY_BEAT_SCHEDULE). Emails each candidate
+    their personal link INTERVIEW_LINK_LEAD_MINUTES before the interview."""
+    from apps.jobs.services.interview_scheduling_service import send_due_links
+
+    return send_due_links()
+
+
+   

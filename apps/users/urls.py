@@ -13,9 +13,9 @@ from .admin_views import (
     AdminVerifyEmployerAPIView,
 )
 from .views import (
-    CandidateDashboardAPIView,
+    # CandidateDashboardAPIView,
     CandidateProfileDetailAPIView,
-    EmployerDashboardAPIView,
+    # EmployerDashboardAPIView,
     EmployerListAPIView,
     EmployerProfileDetailAPIView,
     LogoutAPIView,
@@ -28,16 +28,16 @@ urlpatterns = [
     path("auth/logout/", LogoutAPIView.as_view(), name="logout"),
     path("auth/login/", ThrottledLoginView.as_view(), name="login"),
     path("auth/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
-    path(
-        "dashboard/employer/",
-        EmployerDashboardAPIView.as_view(),
-        name="employer_dashboard",
-    ),
-    path(
-        "dashboard/candidate/",
-        CandidateDashboardAPIView.as_view(),
-        name="candidate_dashboard",
-    ),
+    # path(
+    #     "dashboard/employer/",
+    #     EmployerDashboardAPIView.as_view(),
+    #     name="employer_dashboard",
+    # ),
+    # path(
+    #     "dashboard/candidate/",
+    #     CandidateDashboardAPIView.as_view(),
+    #     name="candidate_dashboard",
+    # ),
     path(
         "profile/employer/<int:pk>/",
         EmployerProfileDetailAPIView.as_view(),

@@ -5,4 +5,4 @@ class JobsConfig(AppConfig):
     name = "apps.jobs"
 
     def ready(self):
-        pass
+        import apps.jobs.signals # noqa: F401
